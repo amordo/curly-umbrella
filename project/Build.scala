@@ -915,6 +915,19 @@ object Build {
       .withJUnitPlugin
       .withNativeCompilerPlugin
       .withScalaStandardLibrary
+      .mapBinaryVersions {
+        case "3" =>
+          _.settings(
+            nativeConfig ~= {
+              _.withCompileOptions(
+                _ ++ Seq("-g", "-fno-omit-frame-pointer")
+              )
+                .withMode(Mode.releaseFast)
+                .withGarbageCollectorConfig(_.withStatsEnabled(true))
+            }
+          )
+        case _ => identity
+      }
       .dependsOn(javalib, testInterface % "test", junitRuntime % "test")
 
 // Testing infrastructure ------------------------------------------------

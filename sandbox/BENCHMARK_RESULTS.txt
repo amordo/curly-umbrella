@@ -1,0 +1,87 @@
+Сравнение RBMM (unsafe.Zone, SafeZone) и Managed (GC Immix) на датасете NYC Taxi
+==================================================================================
+
+1. Цель и сценарий
+------------------
+- Датасет: ~/Downloads/trip_data/trip_data_1.csv (2.3 ГБ, 14 776 615 строк, 14 колонок).
+- Сборка: sandbox3 (Scala 3.10.1, Scala Native 0.5.13, Mode.releaseFast, GC Immix,
+  GC stats enabled, multithreading enabled).
+- Рабочая нагрузка (батчевый ETL + локальная агрегация, батч = 10 000 строк):
+  1) Общий слой I/O: read-only mmap файла, разбиение на 74 байтовых чанка по 32 МБ,
+     выровненных по '\n', раздача потокам через AtomicInteger.
+  2) Парсинг батча в структурированные записи (идентичный байтовый парсер полей).
+  3) Фильтрация валидных поездок (дистанция, время, bbox NYC) и локальная группировка
+     по ключу (medallion, pickupHour) с подсчётом count, sumDist, sumSpeed, maxDist.
+  4) Свертка локального агрегата в компактный итог потока и освобождение батча.
+- Проверка корректности: все 3 реализации дают побитово совпадающие итоги
+  (rows=14776615, valid=14422669, batchKeys=11167606, maxDist=100.00,
+   checksum=0xb47da4a800000003).
+
+2. Реализованный стенд (sandbox/src/main/scala/)
+------------------------------------------------
+- CsvParser.scala       — mmap-ридер, разбиение на чанки, общие парсеры и FNV-1a хеш.
+- ManagedRunner.scala   — managed-версия (Array[ManagedTrip], String, java.util.HashMap).
+- ZoneSmallRunner.scala — unsafe.Zone вариант A (100% аллокаций <= 2048 B через 4 КБ
+                          страницы MemoryPool: интрузивный список TripNode 96 Б,
+                          C-строки, двухуровневая хеш-таблица из 16 субтаблиц по 2048 Б).
+- SafeZoneRunner.scala  — scala.scalanative.memory.SafeZone (без captureChecking,
+                          обычные Scala-классы SafeZoneTrip/SafeZoneAgg и Array[Byte]).
+- Test.scala            — CLI (--mode managed|zone|safezone|both|all, --threads,
+                          --batch-size, --chunk-mb, --file), замеры wall/user/sys CPU,
+                          квантилей латентности батча (p50/p95/p99/max) и верификация.
+
+3. Команды сборки и запуска
+---------------------------
+Сборка:
+  sbt --batch "sandbox3/nativeLink"
+
+Запуск всех вариантов со сверкой (пример для 1 потока):
+  ./target/out/native0.5/scala-3.10.1/sandbox/sandbox \
+    --mode all --threads 1 --batch-size 10000
+
+Изолированный замер с Peak RSS и статистикой Immix GC:
+  GC_STATS_FILE=/tmp/gc.csv /usr/bin/time -l \
+    ./target/out/native0.5/scala-3.10.1/sandbox/sandbox \
+    --mode <managed|zone|safezone> --threads <1|8> --batch-size 10000
+
+4. Результаты замеров (изолированные процессы, trip_data_1.csv, батч 10k, Immix)
+--------------------------------------------------------------------------------
+
+4.1. 8 потоков (managed vs unsafe.Zone вариант A)
+  Метрика                  | managed               | zone (вариант A)
+  -------------------------|-----------------------|-----------------------
+  Wall time                | 4434.6 ms (4.43 s)    | 1680.0 ms (1.68 s) [2.64x]
+  Throughput               | 528.9 MB/s (3.33 M/s) | 1396.2 MB/s (8.80 M/s)
+  Batch lat p50/p99/max    | 21.73/41.04/60.00 ms  | 7.53/17.81/25.46 ms
+  CPU (user / sys)         | 14.71 s / 1.54 s      | 10.90 s / 0.36 s
+  Peak memory (private)    | 549 MB                | 293 MB
+  Immix GC (GC_STATS_FILE) | 46 сборок (329.8 ms)  | 37 сборок (93.0 ms)
+
+4.2. 1 поток (managed vs unsafe.Zone вариант A vs SafeZone)
+  Метрика                  | managed               | zone (вариант A)      | safezone
+  -------------------------|-----------------------|-----------------------|-----------------------
+  Wall time                | 16.11 s (1.00x)       | 8.66 s (1.86x)        | 6.18 s (2.61x)
+  Throughput               | 145.6 MB/s (0.92 M/s) | 270.9 MB/s (1.71 M/s) | 379.7 MB/s (2.39 M/s)
+  Batch lat p50/p99/max    | 10.77/12.67/18.96 ms  | 5.76/6.66/10.12 ms    | 4.15/4.47/5.21 ms
+  CPU (user / sys)         | 12.79 s / 0.54 s      | 8.47 s / 0.17 s       | 6.03 s / 0.15 s
+  Peak memory (private)    | 70.8 MB               | 73.7 MB               | 7.5 MB
+  Immix GC (GC_STATS_FILE) | 369 сборок (138.2 ms) | 192 сборки (74.5 ms)  | 0 сборок (0.0 ms)
+
+5. Основные наблюдения и выводы
+-------------------------------
+- На 1 потоке SafeZone показал лучший результат: 0 сборок GC, 7.5 МБ private memory
+  (в ~10 раз меньше managed и unsafe.Zone), минимальный джиттер латентности батча
+  (p50=4.15 ms, max=5.21 ms) и ускорение 2.61x относительно managed.
+- В unsafe.Zone сохраняются сборки GC (37 на 8 потоках, 192 на 1 потоке) из-за
+  боксинга USize/Ptr на границе виртуального вызова Zone.alloc(CSize) в releaseFast.
+- Стоковый SafeZone (nativelib/.../zone/Zone.c, MemoryPool.c) НЕ потокобезопасен
+  (глобальные пулы без синхронизации), поэтому его корректно гонять на 1 потоке
+  либо после добавления мьютекса/_Thread_local в C-пул.
+- На 1 потоке основной вклад в отрыв zone/safezone от managed — не паузы GC (0.14 s),
+  а меньшее число аллокаций (отказ от String с UTF-16 копированием и java.util.HashMap
+  с аллокацией ключей на get и ресайзами), bump-pointer аллокация и L2/L3 кэш-локальность.
+- На 8 потоках дополнительно сказывается STW-эффект Immix: managed утилизировал ~3.3 ядра
+  против ~6.5 ядер у unsafe.Zone.
+- Для выделения «чистого» эффекта RBMM vs GC (без вклада String/HashMap) следующим шагом
+  имеет смысл добавить вариант managed на Array[Byte] и той же самописной хеш-таблице,
+  что и в SafeZoneRunner.

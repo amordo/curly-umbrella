@@ -1,0 +1,87 @@
+Comparison of RBMM (unsafe.Zone, SafeZone) and Managed (Immix GC) on the NYC Taxi Dataset
+=========================================================================================
+
+1. Goal and Scenario
+--------------------
+- Dataset: ~/Downloads/trip_data/trip_data_1.csv (2.3 GB, 14,776,615 rows, 14 columns).
+- Build: sandbox3 (Scala 3.10.1, Scala Native 0.5.13, Mode.releaseFast, Immix GC,
+  GC stats enabled, multithreading enabled).
+- Workload (batch ETL + local aggregation, batch size = 10,000 rows):
+  1) Shared I/O layer: read-only mmap of the file, split into 74 byte chunks of 32 MB
+     aligned on '\n', distributed to threads via AtomicInteger.
+  2) Parsing each batch into structured records (identical byte-level field parser).
+  3) Filtering valid trips (distance, duration, NYC bbox) and local grouping
+     by key (medallion, pickupHour) computing count, sumDist, sumSpeed, maxDist.
+  4) Folding the local aggregate into a compact per-thread summary and releasing the batch.
+- Correctness check: all 3 implementations produce bit-identical results
+  (rows=14776615, valid=14422669, batchKeys=11167606, maxDist=100.00,
+   checksum=0xb47da4a800000003).
+
+2. Implemented Benchmark Suite (sandbox/src/main/scala/)
+--------------------------------------------------------
+- CsvParser.scala       — mmap reader, chunk splitting, shared parsers, and FNV-1a hash.
+- ManagedRunner.scala   — managed version (Array[ManagedTrip], String, java.util.HashMap).
+- ZoneSmallRunner.scala — unsafe.Zone variant A (100% of allocations <= 2048 B via 4 KB
+                          MemoryPool pages: intrusive list of 96 B TripNode entries,
+                          C-strings, two-level hash table of 16 subtables of 2048 B each).
+- SafeZoneRunner.scala  — scala.scalanative.memory.SafeZone (without captureChecking,
+                          regular Scala classes SafeZoneTrip/SafeZoneAgg and Array[Byte]).
+- Test.scala            — CLI (--mode managed|zone|safezone|both|all, --threads,
+                          --batch-size, --chunk-mb, --file), wall/user/sys CPU timing,
+                          batch latency quantiles (p50/p95/p99/max), and verification.
+
+3. Build and Run Commands
+-------------------------
+Build:
+  sbt --batch "sandbox3/nativeLink"
+
+Run all variants with verification (example for 1 thread):
+  ./target/out/native0.5/scala-3.10.1/sandbox/sandbox \
+    --mode all --threads 1 --batch-size 10000
+
+Isolated measurement with Peak RSS and Immix GC statistics:
+  GC_STATS_FILE=/tmp/gc.csv /usr/bin/time -l \
+    ./target/out/native0.5/scala-3.10.1/sandbox/sandbox \
+    --mode <managed|zone|safezone> --threads <1|8> --batch-size 10000
+
+4. Benchmark Results (isolated processes, trip_data_1.csv, 10k batch, Immix)
+----------------------------------------------------------------------------
+
+4.1. 8 threads (managed vs unsafe.Zone variant A)
+  Metric                   | managed                   | zone (variant A)
+  -------------------------|---------------------------|---------------------------
+  Wall time                | 4434.6 ms (4.43 s)        | 1680.0 ms (1.68 s) [2.64x]
+  Throughput               | 528.9 MB/s (3.33 M/s)     | 1396.2 MB/s (8.80 M/s)
+  Batch lat p50/p99/max    | 21.73/41.04/60.00 ms      | 7.53/17.81/25.46 ms
+  CPU (user / sys)         | 14.71 s / 1.54 s          | 10.90 s / 0.36 s
+  Peak memory (private)    | 549 MB                    | 293 MB
+  Immix GC (GC_STATS_FILE) | 46 collections (329.8 ms) | 37 collections (93.0 ms)
+
+4.2. 1 thread (managed vs unsafe.Zone variant A vs SafeZone)
+  Metric                   | managed                    | zone (variant A)           | safezone
+  -------------------------|----------------------------|----------------------------|-----------------------
+  Wall time                | 16.11 s (1.00x)            | 8.66 s (1.86x)             | 6.18 s (2.61x)
+  Throughput               | 145.6 MB/s (0.92 M/s)      | 270.9 MB/s (1.71 M/s)      | 379.7 MB/s (2.39 M/s)
+  Batch lat p50/p99/max    | 10.77/12.67/18.96 ms       | 5.76/6.66/10.12 ms         | 4.15/4.47/5.21 ms
+  CPU (user / sys)         | 12.79 s / 0.54 s           | 8.47 s / 0.17 s            | 6.03 s / 0.15 s
+  Peak memory (private)    | 70.8 MB                    | 73.7 MB                    | 7.5 MB
+  Immix GC (GC_STATS_FILE) | 369 collections (138.2 ms) | 192 collections (74.5 ms)  | 0 collections (0.0 ms)
+
+5. Key Observations and Conclusions
+-----------------------------------
+- On 1 thread, SafeZone achieved the best result: 0 GC collections, 7.5 MB private memory
+  (~10x less than managed and unsafe.Zone), minimal batch latency jitter
+  (p50=4.15 ms, max=5.21 ms), and a 2.61x speedup over managed.
+- In unsafe.Zone, GC collections still occur (37 on 8 threads, 192 on 1 thread) due to
+  USize/Ptr boxing at the virtual call boundary of Zone.alloc(CSize) in releaseFast.
+- Stock SafeZone (nativelib/.../zone/Zone.c, MemoryPool.c) is NOT thread-safe
+  (global pools without synchronization), so it can only be run correctly on 1 thread
+  or after adding a mutex/_Thread_local to the C pool.
+- On 1 thread, the main contributor to the lead of zone/safezone over managed is not GC pauses (0.14 s),
+  but fewer allocations (avoiding String with UTF-16 copying and java.util.HashMap
+  with key allocations on get and resizes), bump-pointer allocation, and L2/L3 cache locality.
+- On 8 threads, Immix's STW effect additionally plays a role: managed utilized ~3.3 cores
+  compared to ~6.5 cores for unsafe.Zone.
+- To isolate the "pure" RBMM vs GC effect (without the String/HashMap overhead), a sensible
+  next step is to add a managed variant using Array[Byte] and the same custom hash table
+  as in SafeZoneRunner.
